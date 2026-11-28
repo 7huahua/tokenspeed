@@ -183,9 +183,10 @@ def prepare_decode_tables(
     Each target is None or a disjoint
     (length buffer, page table, length floor) tuple owned by its leaf. Destinations
     must not alias live sources or each other. Length floors <= 1 preserve the input.
-    Non-CUDA tensors use the Torch reference; GPU implementations use the registry.
+    CUDA, ROCm and Ascend dispatch through the kernel registry. Other devices
+    use the Torch reference.
     """
-    if not tables.is_cuda:
+    if not (tables.is_cuda or tables.device.type == "npu"):
         from tokenspeed_kernel.numerics.torch.metadata import (
             torch_prepare_decode_tables,
         )
@@ -283,3 +284,454 @@ def triton_prepare_decode_tables(
         CAPACITY=tables.shape[2],
         BLOCK=256,
     )
+
+
+_ASCEND_CHUNK_GROUPS = 4
+
+
+@triton.jit
+def _ascend_decode_tables_one_group(
+    src,
+    src_s0,
+    src_s1,
+    cols,
+    lt,
+    lt_s0,
+    lt_s1,
+    ll,
+    ll_s0,
+    tables,
+    table_stride,
+    group_stride,
+    locations,
+    location_stride,
+    lengths,
+    row,
+    tile,
+    col,
+    actual_bs,
+    tokens_per_req,
+    g_idx,
+    RATIO: tl.constexpr,
+    ATOM_PAGE: tl.constexpr,
+    PAGE_CNT: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    FLOOR: tl.constexpr,
+    COPY: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LOC_BLOCK: tl.constexpr,
+    TABLE_COL_STRIDE: tl.constexpr,
+    SLOT_STRIDE: tl.constexpr,
+    LENGTH_STRIDE: tl.constexpr,
+):
+    source = src + row * src_s0.to(tl.int64)
+    if RATIO == 1 and ATOM_PAGE == 1:
+        raw = tl.load(
+            source + col.to(tl.int64) * src_s1.to(tl.int64),
+            (row < actual_bs) & (col < cols) & (col < PAGE_CNT),
+            other=0,
+        )
+        page = tl.where(raw > 0, raw, 0)
+    else:
+        raw_col = col // RATIO
+        raw = tl.load(
+            source + raw_col.to(tl.int64) * src_s1.to(tl.int64),
+            (row < actual_bs) & (raw_col < cols) & (col < PAGE_CNT),
+            other=0,
+        ).to(tl.int64)
+        page = tl.where(raw > 0, raw * ATOM_PAGE + col % RATIO, 0).to(tl.int32)
+    tl.store(
+        tables
+        + g_idx.to(tl.int64) * group_stride.to(tl.int64)
+        + row * table_stride.to(tl.int64)
+        + col.to(tl.int64) * TABLE_COL_STRIDE,
+        page,
+        col < CAPACITY,
+    )
+    if COPY:
+        tl.store(
+            lt + row * lt_s0.to(tl.int64) + col.to(tl.int64) * lt_s1.to(tl.int64),
+            page,
+            col < PAGE_CNT,
+        )
+    if tile == 0:
+        length = tl.load(lengths + row * LENGTH_STRIDE).to(tl.int64)
+        if COPY:
+            value = tl.maximum(length, FLOOR) if FLOOR > 1 else length
+            tl.store(ll + row * ll_s0.to(tl.int64), value.to(tl.int32))
+        for start in range(0, tokens_per_req, LOC_BLOCK):
+            step = start + tl.arange(0, LOC_BLOCK)
+            pos = tl.maximum(length - tokens_per_req + step, 0)
+            index = pos // PAGE_SIZE
+            block = index if RATIO == 1 else index // RATIO
+            window_raw = tl.load(
+                source + block * src_s1.to(tl.int64),
+                (row < actual_bs)
+                & (step < tokens_per_req)
+                & (index < PAGE_CNT)
+                & (block < cols),
+                other=0,
+            ).to(tl.int64)
+            window_page = (
+                window_raw
+                if (RATIO == 1 and ATOM_PAGE == 1)
+                else (window_raw * ATOM_PAGE + index % RATIO)
+            )
+            loc = tl.where(
+                window_raw > 0,
+                window_page * PAGE_SIZE + pos % PAGE_SIZE,
+                0,
+            )
+            tl.store(
+                locations
+                + g_idx.to(tl.int64) * location_stride.to(tl.int64)
+                + (row * tokens_per_req.to(tl.int64) + step) * SLOT_STRIDE,
+                loc.to(tl.int32),
+                step < tokens_per_req,
+            )
+
+
+@triton.jit(
+    do_not_specialize=[
+        "actual_bs",
+        "table_stride",
+        "group_stride",
+        "location_stride",
+        "tokens_per_req",
+        "group_offset",
+        *(f"src_s0_{i}" for i in range(_ASCEND_CHUNK_GROUPS)),
+        *(f"src_s1_{i}" for i in range(_ASCEND_CHUNK_GROUPS)),
+        *(f"cols_{i}" for i in range(_ASCEND_CHUNK_GROUPS)),
+        *(f"lt_s0_{i}" for i in range(_ASCEND_CHUNK_GROUPS)),
+        *(f"lt_s1_{i}" for i in range(_ASCEND_CHUNK_GROUPS)),
+        *(f"ll_s0_{i}" for i in range(_ASCEND_CHUNK_GROUPS)),
+    ],
+    do_not_specialize_on_alignment=[
+        *(f"src{i}" for i in range(_ASCEND_CHUNK_GROUPS)),
+        *(f"lt{i}" for i in range(_ASCEND_CHUNK_GROUPS)),
+        *(f"ll{i}" for i in range(_ASCEND_CHUNK_GROUPS)),
+    ],
+)
+def _ascend_decode_tables_kernel(
+    src0,
+    src_s0_0,
+    src_s1_0,
+    cols_0,
+    lt0,
+    lt_s0_0,
+    lt_s1_0,
+    ll0,
+    ll_s0_0,
+    src1,
+    src_s0_1,
+    src_s1_1,
+    cols_1,
+    lt1,
+    lt_s0_1,
+    lt_s1_1,
+    ll1,
+    ll_s0_1,
+    src2,
+    src_s0_2,
+    src_s1_2,
+    cols_2,
+    lt2,
+    lt_s0_2,
+    lt_s1_2,
+    ll2,
+    ll_s0_2,
+    src3,
+    src_s0_3,
+    src_s1_3,
+    cols_3,
+    lt3,
+    lt_s0_3,
+    lt_s1_3,
+    ll3,
+    ll_s0_3,
+    tables,
+    table_stride,
+    group_stride,
+    locations,
+    location_stride,
+    lengths,
+    actual_bs,
+    tokens_per_req,
+    group_offset,
+    RATIO_0: tl.constexpr,
+    ATOM_0: tl.constexpr,
+    PAGE_0: tl.constexpr,
+    PSIZE_0: tl.constexpr,
+    FLOOR_0: tl.constexpr,
+    COPY_0: tl.constexpr,
+    RATIO_1: tl.constexpr,
+    ATOM_1: tl.constexpr,
+    PAGE_1: tl.constexpr,
+    PSIZE_1: tl.constexpr,
+    FLOOR_1: tl.constexpr,
+    COPY_1: tl.constexpr,
+    RATIO_2: tl.constexpr,
+    ATOM_2: tl.constexpr,
+    PAGE_2: tl.constexpr,
+    PSIZE_2: tl.constexpr,
+    FLOOR_2: tl.constexpr,
+    COPY_2: tl.constexpr,
+    RATIO_3: tl.constexpr,
+    ATOM_3: tl.constexpr,
+    PAGE_3: tl.constexpr,
+    PSIZE_3: tl.constexpr,
+    FLOOR_3: tl.constexpr,
+    COPY_3: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BLOCK: tl.constexpr,
+    LOC_BLOCK: tl.constexpr,
+    TABLE_COL_STRIDE: tl.constexpr,
+    SLOT_STRIDE: tl.constexpr,
+    LENGTH_STRIDE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1)
+    tile = tl.program_id(2)
+    col = tile * BLOCK + tl.arange(0, BLOCK)
+
+    if group == 0:
+        _ascend_decode_tables_one_group(
+            src0,
+            src_s0_0,
+            src_s1_0,
+            cols_0,
+            lt0,
+            lt_s0_0,
+            lt_s1_0,
+            ll0,
+            ll_s0_0,
+            tables,
+            table_stride,
+            group_stride,
+            locations,
+            location_stride,
+            lengths,
+            row,
+            tile,
+            col,
+            actual_bs,
+            tokens_per_req,
+            group_offset + 0,
+            RATIO_0,
+            ATOM_0,
+            PAGE_0,
+            PSIZE_0,
+            FLOOR_0,
+            COPY_0,
+            CAPACITY,
+            BLOCK,
+            LOC_BLOCK,
+            TABLE_COL_STRIDE,
+            SLOT_STRIDE,
+            LENGTH_STRIDE,
+        )
+    if NUM_GROUPS > 1:
+        if group == 1:
+            _ascend_decode_tables_one_group(
+                src1,
+                src_s0_1,
+                src_s1_1,
+                cols_1,
+                lt1,
+                lt_s0_1,
+                lt_s1_1,
+                ll1,
+                ll_s0_1,
+                tables,
+                table_stride,
+                group_stride,
+                locations,
+                location_stride,
+                lengths,
+                row,
+                tile,
+                col,
+                actual_bs,
+                tokens_per_req,
+                group_offset + 1,
+                RATIO_1,
+                ATOM_1,
+                PAGE_1,
+                PSIZE_1,
+                FLOOR_1,
+                COPY_1,
+                CAPACITY,
+                BLOCK,
+                LOC_BLOCK,
+                TABLE_COL_STRIDE,
+                SLOT_STRIDE,
+                LENGTH_STRIDE,
+            )
+    if NUM_GROUPS > 2:
+        if group == 2:
+            _ascend_decode_tables_one_group(
+                src2,
+                src_s0_2,
+                src_s1_2,
+                cols_2,
+                lt2,
+                lt_s0_2,
+                lt_s1_2,
+                ll2,
+                ll_s0_2,
+                tables,
+                table_stride,
+                group_stride,
+                locations,
+                location_stride,
+                lengths,
+                row,
+                tile,
+                col,
+                actual_bs,
+                tokens_per_req,
+                group_offset + 2,
+                RATIO_2,
+                ATOM_2,
+                PAGE_2,
+                PSIZE_2,
+                FLOOR_2,
+                COPY_2,
+                CAPACITY,
+                BLOCK,
+                LOC_BLOCK,
+                TABLE_COL_STRIDE,
+                SLOT_STRIDE,
+                LENGTH_STRIDE,
+            )
+    if NUM_GROUPS > 3:
+        if group == 3:
+            _ascend_decode_tables_one_group(
+                src3,
+                src_s0_3,
+                src_s1_3,
+                cols_3,
+                lt3,
+                lt_s0_3,
+                lt_s1_3,
+                ll3,
+                ll_s0_3,
+                tables,
+                table_stride,
+                group_stride,
+                locations,
+                location_stride,
+                lengths,
+                row,
+                tile,
+                col,
+                actual_bs,
+                tokens_per_req,
+                group_offset + 3,
+                RATIO_3,
+                ATOM_3,
+                PAGE_3,
+                PSIZE_3,
+                FLOOR_3,
+                COPY_3,
+                CAPACITY,
+                BLOCK,
+                LOC_BLOCK,
+                TABLE_COL_STRIDE,
+                SLOT_STRIDE,
+                LENGTH_STRIDE,
+            )
+
+
+@register_kernel(
+    "metadata",
+    "prepare_decode_tables",
+    name="ascend_triton_prepare_decode_tables",
+    solution="triton",
+    capability=CapabilityRequirement(vendors=frozenset({"ascend"})),
+    signatures=format_signatures("tables", "dense", {torch.int32}),
+    priority=Priority.PORTABLE,
+)
+def ascend_triton_prepare_decode_tables(
+    sources,
+    tables,
+    locations,
+    lengths,
+    actual_bs,
+    tokens_per_req,
+    ratios,
+    atom_pages_per_block,
+    pages,
+    page_sizes,
+    targets,
+):
+    """Ascend NPU implementation of :func:`prepare_decode_tables`."""
+    bs = lengths.numel()
+    if bs == 0 or not sources:
+        return
+    capacity = tables.shape[2]
+    block = 128
+    loc_block = 8
+    tiles = triton.cdiv(capacity, block)
+    for start_g in range(0, len(sources), _ASCEND_CHUNK_GROUPS):
+        end_g = min(start_g + _ASCEND_CHUNK_GROUPS, len(sources))
+        cnt = end_g - start_g
+        args = []
+        const_kwargs = {}
+        for i in range(_ASCEND_CHUNK_GROUPS):
+            if i < cnt:
+                g = start_g + i
+                src = sources[g]
+                tgt = targets[g]
+                lt = tgt[1] if tgt is not None else tables
+                ll = tgt[0] if tgt is not None else lengths
+                args.extend(
+                    [
+                        src,
+                        src.stride(0),
+                        src.stride(1),
+                        src.shape[1],
+                        lt,
+                        lt.stride(0) if tgt is not None else 0,
+                        lt.stride(1) if tgt is not None else 0,
+                        ll,
+                        ll.stride(0) if tgt is not None else 0,
+                    ]
+                )
+                const_kwargs[f"RATIO_{i}"] = ratios[g]
+                const_kwargs[f"ATOM_{i}"] = atom_pages_per_block[g]
+                const_kwargs[f"PAGE_{i}"] = pages[g]
+                const_kwargs[f"PSIZE_{i}"] = page_sizes[g]
+                const_kwargs[f"FLOOR_{i}"] = tgt[2] if tgt is not None else 1
+                const_kwargs[f"COPY_{i}"] = tgt is not None
+            else:
+                src = sources[0]
+                args.extend([src, 0, 0, 0, tables, 0, 0, lengths, 0])
+                const_kwargs[f"RATIO_{i}"] = 1
+                const_kwargs[f"ATOM_{i}"] = 1
+                const_kwargs[f"PAGE_{i}"] = 1
+                const_kwargs[f"PSIZE_{i}"] = 1
+                const_kwargs[f"FLOOR_{i}"] = 1
+                const_kwargs[f"COPY_{i}"] = False
+        _ascend_decode_tables_kernel[(bs, cnt, tiles)](
+            *args,
+            tables,
+            tables.stride(1),
+            tables.stride(0),
+            locations,
+            locations.stride(0),
+            lengths,
+            actual_bs,
+            tokens_per_req,
+            start_g,
+            **const_kwargs,
+            NUM_GROUPS=cnt,
+            CAPACITY=capacity,
+            BLOCK=block,
+            LOC_BLOCK=loc_block,
+            TABLE_COL_STRIDE=tables.stride(2),
+            SLOT_STRIDE=locations.stride(1),
+            LENGTH_STRIDE=lengths.stride(0),
+        )

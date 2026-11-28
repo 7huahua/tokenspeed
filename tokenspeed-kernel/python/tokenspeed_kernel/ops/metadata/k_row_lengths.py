@@ -23,8 +23,8 @@
 A sparse-attention verify scores ``k`` query rows per request. The indexer
 reads each row's request context length, and the sparse decode core reads each
 row's causal KV length: verify row ``t`` sees ``length - (k - 1 - t)`` tokens,
-clamped at zero. On CUDA (and ROCm) devices one Triton launch writes both;
-other devices run the same arithmetic as tensor ops.
+clamped at zero. CUDA, ROCm and Ascend write both in one Triton launch.
+Other devices run the same arithmetic as tensor ops.
 """
 
 from __future__ import annotations
@@ -117,7 +117,7 @@ def expand_k_row_lengths(
         raise ValueError("request lengths must be dense")
     if rows == 0:
         return
-    if not context_lengths.is_cuda:
+    if not (context_lengths.is_cuda or context_lengths.device.type == "npu"):
         context_out.view(requests, k).copy_(context_lengths.unsqueeze(1))
         if causal_out is not None:
             steps = torch.arange(k, device=verify_lengths.device, dtype=torch.int32)

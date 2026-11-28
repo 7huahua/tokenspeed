@@ -112,7 +112,7 @@ def test_fused_advance_compiles_once_across_batch_shapes():
 
 
 def test_advance_runs_on_cpu_tensors_as_tensor_ops():
-    """Devices without the kernel (NPU, CPU tests) take the tensor path."""
+    """CPU takes the tensor path."""
     pool = 16
     slots, inputs, accepts, valid = _batch(6, 2, pool, 1, seed=5)
     cpu = [t.cpu() for t in (slots, inputs, accepts, valid)]

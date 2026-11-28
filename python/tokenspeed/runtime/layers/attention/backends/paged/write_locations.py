@@ -42,7 +42,16 @@ import torch
 from tokenspeed.runtime.utils.triton import tl, triton
 
 
-@triton.jit(do_not_specialize=["num_tokens", "tokens_per_req", "seq_len_offset"])
+@triton.jit(
+    do_not_specialize=[
+        "stride_g",
+        "stride_b",
+        "max_num_pages",
+        "out_stride_g",
+        "tokens_per_req",
+        "seq_len_offset",
+    ]
+)
 def _decode_locs_kernel(
     tables_ptr,  # [G, max_bs, max_num_pages] int32
     page_sizes_ptr,  # [G] int32
@@ -52,32 +61,32 @@ def _decode_locs_kernel(
     stride_b,
     max_num_pages,
     out_stride_g,
-    num_tokens,  # bs * tokens_per_req
     tokens_per_req,
     seq_len_offset,  # added to every loaded length
     BLOCK: tl.constexpr,
 ):
-    g = tl.program_id(0)
-    start = tl.program_id(1) * BLOCK
-    tok = start + tl.arange(0, BLOCK)  # token-major index into out[g]
-    mask = tok < num_tokens
-    req = tok // tokens_per_req
-    step = tok % tokens_per_req
-    seq_len = tl.load(seq_lens_ptr + req, mask=mask, other=1).to(tl.int64)
-    pos = tl.maximum(seq_len + seq_len_offset - tokens_per_req + step, 0)
+    g = tl.program_id(0).to(tl.int64)
+    req = tl.program_id(1).to(tl.int64)
+    seq_len = tl.load(seq_lens_ptr + req).to(tl.int64)
     page_size = tl.load(page_sizes_ptr + g).to(tl.int64)
-    page_idx = pos // page_size
-    overflow = page_idx >= max_num_pages
-    page_idx = tl.minimum(page_idx, max_num_pages - 1)
-    page = tl.load(
-        tables_ptr + g * stride_g + req * stride_b + page_idx, mask=mask, other=0
-    ).to(tl.int64)
-    loc = page * page_size + pos % page_size
-    loc = tl.where(overflow | (page <= 0), 0, loc)
-    tl.store(out_ptr + g * out_stride_g + tok, loc.to(tl.int32), mask=mask)
+    row_table = tables_ptr + g * stride_g.to(tl.int64) + req * stride_b.to(tl.int64)
+    row_out = (
+        out_ptr + g * out_stride_g.to(tl.int64) + req * tokens_per_req.to(tl.int64)
+    )
+    for start in range(0, tokens_per_req, BLOCK):
+        step = start + tl.arange(0, BLOCK)
+        mask = step < tokens_per_req
+        pos = tl.maximum(seq_len + seq_len_offset - tokens_per_req + step, 0)
+        page_idx = pos // page_size
+        overflow = page_idx >= max_num_pages
+        page_idx = tl.minimum(page_idx, max_num_pages - 1)
+        page = tl.load(row_table + page_idx, mask=mask, other=0).to(tl.int64)
+        loc = page * page_size + pos % page_size
+        loc = tl.where(overflow | (page <= 0), 0, loc)
+        tl.store(row_out + step, loc.to(tl.int32), mask=mask)
 
 
-@triton.jit(do_not_specialize=["max_num_pages", "out_stride_g"])
+@triton.jit(do_not_specialize=["stride_g", "stride_b", "max_num_pages", "out_stride_g"])
 def _extend_locs_kernel(
     tables_ptr,  # [G, max_bs, max_num_pages] int32
     page_sizes_ptr,  # [G] int32
@@ -91,8 +100,8 @@ def _extend_locs_kernel(
     out_stride_g,
     BLOCK: tl.constexpr,
 ):
-    g = tl.program_id(0)
-    req = tl.program_id(1)
+    g = tl.program_id(0).to(tl.int64)
+    req = tl.program_id(1).to(tl.int64)
     prefix = tl.load(prefix_lens_ptr + req).to(tl.int64)
     num_new = tl.load(extend_lens_ptr + req)
     out_base = tl.load(cu_extend_lens_ptr + req).to(tl.int64)
@@ -105,14 +114,19 @@ def _extend_locs_kernel(
         overflow = page_idx >= max_num_pages
         page_idx = tl.minimum(page_idx, max_num_pages - 1)
         page = tl.load(
-            tables_ptr + g * stride_g + req * stride_b + page_idx,
+            tables_ptr
+            + g * stride_g.to(tl.int64)
+            + req * stride_b.to(tl.int64)
+            + page_idx,
             mask=mask,
             other=0,
         ).to(tl.int64)
         loc = page * page_size + pos % page_size
         loc = tl.where(overflow | (page <= 0), 0, loc)
         tl.store(
-            out_ptr + g * out_stride_g + out_base + offs, loc.to(tl.int32), mask=mask
+            out_ptr + g * out_stride_g.to(tl.int64) + out_base + offs,
+            loc.to(tl.int32),
+            mask=mask,
         )
 
 
@@ -233,9 +247,9 @@ def _write_locations(
             f"decode write-location buffer holds {out.shape[1]} slots per group, "
             f"need {num_tokens} (bs={bs}, tokens_per_req={n})"
         )
-    if tables.is_cuda:
-        block = 128
-        grid = (tables.shape[0], triton.cdiv(num_tokens, block))
+    if tables.is_cuda or tables.device.type == "npu":
+        block = max(8, min(128, triton.next_power_of_2(n)))
+        grid = (tables.shape[0], bs)
         _decode_locs_kernel[grid](
             tables,
             page_sizes,
@@ -245,7 +259,6 @@ def _write_locations(
             tables.stride(1),
             tables.shape[2],
             out.stride(0),
-            num_tokens,
             n,
             seq_len_offset,
             BLOCK=block,
@@ -292,7 +305,7 @@ def extend_write_locations(
         return out
     cu_extend = torch.zeros(bs + 1, dtype=torch.int32, device=tables.device)
     torch.cumsum(extend_seq_lens, dim=0, out=cu_extend[1:])
-    if tables.is_cuda:
+    if tables.is_cuda or tables.device.type == "npu":
         _extend_locs_kernel[(tables.shape[0], bs)](
             tables,
             page_sizes,

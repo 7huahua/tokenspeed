@@ -306,9 +306,11 @@ class TestHostPageSizeMirror:
         tables = torch.tensor([3, 0, -1], dtype=torch.int32).expand(2, 3, 3).clone()
         stacks.tables.copy_(tables.to(device))
         lengths = torch.tensor([3, 7, 2**31 - 2], dtype=torch.int32, device=device)
-        # Prove the guard detects the old device-scalar fallback.
-        with pytest.raises(AssertionError, match="page-size scalar"):
-            with NoScalarReads():
+        # The CPU path without host page sizes still reads scalars.
+        if device == "cpu":
+            with pytest.raises(
+                AssertionError, match="page-size scalar"
+            ), NoScalarReads():
                 decode_write_locations(
                     stacks.tables,
                     stacks.page_sizes,
