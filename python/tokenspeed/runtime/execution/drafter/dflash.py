@@ -1519,6 +1519,9 @@ class DFlash(BaseDrafter):
         self,
         current_tokens: torch.Tensor,
         prepared: bool = False,
+        *,
+        pre_body: Callable[[], None] | None = None,
+        pre_head: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         bs = current_tokens.shape[0]
         req_pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
@@ -1575,6 +1578,8 @@ class DFlash(BaseDrafter):
             input_embeds.view(bs, self.draft_query_width, -1)[:, 1:].copy_(
                 self.mask_embedding_partial
             )
+        if pre_body is not None:
+            pre_body()
 
         with torch.inference_mode():
             logits_output = self.draft_model_runner.forward(
@@ -1593,6 +1598,8 @@ class DFlash(BaseDrafter):
         draft_hidden = draft_hidden.view(bs, self.draft_query_width, self.hidden_size)
 
         next_tokens = self.next_tokens_buf[:bs]
+        if pre_head is not None:
+            pre_head()
         return self._sample_block(draft_hidden, block_ids, next_tokens)
 
     def _block_context(self, bs: int, num_extends: int) -> ForwardContext:
@@ -1820,9 +1827,16 @@ class DFlash(BaseDrafter):
         logits_output: LogitsProcessorOutput,
         output_tokens: torch.Tensor,
         accept_lengths: torch.Tensor,
+        *,
+        pre_body: Callable[[], None] | None = None,
+        pre_head: Callable[[], None] | None = None,
     ) -> torch.Tensor:
         if self.target_model is None:
             raise RuntimeError("DFLASH drafter is not bound to a target model.")
+        if (pre_body is not None or pre_head is not None) and base_ctx.num_extends != 0:
+            raise ValueError(
+                "A DFLASH pre-body/pre-head callback requires a decode-only batch."
+            )
 
         if self.draft_sampler is not None:
             self.draft_sampler.prepare_round(
@@ -1855,6 +1869,13 @@ class DFlash(BaseDrafter):
                 draft_query_width=self.draft_query_width,
                 max_draft_prefix=max_draft_prefix,
             )
+            if pre_body is not None or pre_head is not None:
+                return self._draft_native(
+                    current_tokens,
+                    prepared=True,
+                    pre_body=pre_body,
+                    pre_head=pre_head,
+                )
             return self._draft_native(current_tokens, prepared=True)
 
         self._current_tokens_from_output(

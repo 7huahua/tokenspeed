@@ -44,6 +44,10 @@ from tokenspeed.runtime.execution.cudagraph_memory import (
     CapturedLadder,
     probe_positions,
 )
+from tokenspeed.runtime.execution.dflash_kda_commit import (
+    DFlashKDACommit,
+    PostMwcKdaCommit,
+)
 from tokenspeed.runtime.execution.forward_batch_info import (
     CaptureHiddenMode,
     ForwardMode,
@@ -526,6 +530,14 @@ class ForwardStepRunner:
 
         self.graphs: dict[tuple[str, int], object] = {}
         self.output_buffers: dict[tuple[str, int], tuple] = {}
+        self._kda_commit_overlap = DFlashKDACommit.enabled_from_env()
+        self._captured_kda_commits: dict[tuple[str, int], DFlashKDACommit] = {}
+        self._recording_kda_commit: DFlashKDACommit | None = None
+        self._kda_post_mwc_overlap = (
+            self.device == "npu" and PostMwcKdaCommit.enabled_from_env()
+        )
+        self._post_mwc_kda_commits: dict[tuple[str, int], PostMwcKdaCommit] = {}
+        self._pending_kda_commit: PostMwcKdaCommit | None = None
         # The padded batch the last call replayed a decode graph at (None: eager).
         self.last_graph_bs: int | None = None
         self._reported_query_graphs: set[tuple[str, int, int | None]] = set()
@@ -689,6 +701,14 @@ class ForwardStepRunner:
             for variant, ladder in self.capture_plan.items()
         }
 
+    def join_pending_kda_commit(self, stream=None) -> bool:
+        """Order work on the consumer stream behind the last replay's commit."""
+        if self.device != "npu" or self._pending_kda_commit is None:
+            return False
+        self._pending_kda_commit.join(stream)
+        self._pending_kda_commit = None
+        return True
+
     def release_graphs(self) -> None:
         """Drop the captured graphs and the pool they share.
 
@@ -701,7 +721,15 @@ class ForwardStepRunner:
 
         if self.draft_overlap is not None:
             self.draft_overlap.release()
+        if self.device == "npu" and self._post_mwc_kda_commits:
+            self.join_pending_kda_commit()
+            # The native commit uses persistent snapshot buffers owned here.
+            # Keep them alive until the device finishes the last launch.
+            self.device_module.synchronize()
+            self._post_mwc_kda_commits.clear()
         self.graphs.clear()
+        if self.device == "npu":
+            self._captured_kda_commits.clear()
         self.output_buffers.clear()
         self._metadata_snapshots.clear()
         self._reported_query_graphs.clear()
@@ -970,8 +998,16 @@ class ForwardStepRunner:
             # eager policy selection and must not be used during graph capture.
             self.drafter.set_decode_graph_query_extent(query_tokens)
 
+        kda_commit = (
+            DFlashKDACommit.for_bucket(self, bs) if self._kda_commit_overlap else None
+        )
+
         def run_once():
-            return self._capture_forward(bs, ctx, sampling_info)
+            self._recording_kda_commit = kda_commit
+            try:
+                return self._capture_forward(bs, ctx, sampling_info)
+            finally:
+                self._recording_kda_commit = None
 
         global _is_cuda_graph_phase
         _is_cuda_graph_phase = True
@@ -1078,6 +1114,19 @@ class ForwardStepRunner:
 
         if self.drafter is not None:
             self.drafter.set_decode_graph_query_extent(None)
+        if kda_commit is None:
+            self._captured_kda_commits.pop((variant, bs), None)
+        else:
+            self._captured_kda_commits[(variant, bs)] = kda_commit
+            logger.info(
+                f"Captured DFlash KDA Commit on an NPU side stream, {bs=}, {variant=}"
+            )
+        if self._kda_post_mwc_overlap:
+            post_mwc_commit = PostMwcKdaCommit.for_bucket(
+                self, bs, shared_commit=kda_commit
+            )
+            if post_mwc_commit is not None:
+                self._post_mwc_kda_commits[(variant, bs)] = post_mwc_commit
         return graph, out
 
     def warmup_decode_path(
@@ -1470,6 +1519,8 @@ class ForwardStepRunner:
         tokens' logprobs and cumulative probabilities (None when not enabled)
         share the tokens' rows on both paths.
         """
+        # Direct callers must join before padding or preparing graph inputs.
+        self.join_pending_kda_commit()
         use_graph = self._can_use_graph(bs, ctx)
         padded_bs = self._padded_bs(bs, ctx) if use_graph else bs
         active_req_pool_indices = self.input_buffers.req_pool_indices_buf[:bs]
@@ -1567,6 +1618,7 @@ class ForwardStepRunner:
                 ctx, actual_bs=bs, padded_bs=padded_bs
             )
 
+        post_mwc_commit: PostMwcKdaCommit | None = None
         if use_graph:
             # Runtime prepare() is called by ModelExecutor with per-request rids
             # BEFORE self.forward_step — we don't refill here to avoid clobbering
@@ -1664,6 +1716,17 @@ class ForwardStepRunner:
                         )
                     else:
                         graph.replay()
+                    if self._kda_post_mwc_overlap:
+                        post_mwc_commit = self._post_mwc_kda_commits.get(graph_key)
+                        if post_mwc_commit is not None:
+                            if bs > 0:
+                                self._pending_kda_commit = post_mwc_commit
+                                # Commit uses the whole bucket, including rows
+                                # whose padding pages were set to -1.
+                                post_mwc_commit.launch(
+                                    self.output_buffers[graph_key][1]
+                                )
+                            post_mwc_commit.retire()
             finally:
                 # Even after a failed replay: later eager forwards must not
                 # skip live rows, in MegaMoE or in the expert load counters.
@@ -1693,15 +1756,25 @@ class ForwardStepRunner:
                         and ctx.output_layout.decode_width == 4
                     ),
                 )
-            self.attn_backend.commit_state_after_acceptance(
-                result[1],
-                num_extends=ctx.num_extends,
-                accepted_path=(
-                    self.sampling_backend.accepted_path(bs, self.config.spec_num_tokens)
-                    if self.config.spec_draft_tree and ctx.num_extends == 0
-                    else None
-                ),
+            recorded_commit = (
+                self._captured_kda_commits.get(graph_key)
+                if use_graph and self.device == "npu"
+                else None
             )
+            if recorded_commit is not None:
+                recorded_commit.retire()
+            elif post_mwc_commit is None:
+                self.attn_backend.commit_state_after_acceptance(
+                    result[1],
+                    num_extends=ctx.num_extends,
+                    accepted_path=(
+                        self.sampling_backend.accepted_path(
+                            bs, self.config.spec_num_tokens
+                        )
+                        if self.config.spec_draft_tree and ctx.num_extends == 0
+                        else None
+                    ),
+                )
 
         self.last_graph_bs = padded_bs if use_graph else None
         return result

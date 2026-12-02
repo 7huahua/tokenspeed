@@ -1051,6 +1051,12 @@ class ModelExecutor:
 
     def forget_served_inputs(self) -> None:
         """Return what dummy forwards read to its startup state; call only while no request holds a slot."""
+        if self.device == "npu" and self.forward_step.join_pending_kda_commit(
+            self.execution_stream
+        ):
+            current = self.device_module.current_stream()
+            if current != self.execution_stream:
+                current.wait_stream(self.execution_stream)
         # Dummy batches index real slots, whose served lengths would place rows past the rope tables.
         self._active_multimodal_context = None
         self._active_positions_override = None
@@ -1082,6 +1088,8 @@ class ModelExecutor:
         collection is what actually drops them; without it empty_cache returns
         0.34 GB less on Qwen3-8B.
         """
+        if self.device == "npu":
+            self.forward_step.join_pending_kda_commit(self.execution_stream)
         self.forward_step.release_graphs()
         self.prefill_graph.release_graphs()
         if self.drafter is not None:
@@ -2284,44 +2292,71 @@ class ModelExecutor:
         if self.tree_spec is not None and ctx.num_extends == 0:
             self._compact_accepted_tree(ctx.bs, logits_output)
 
-        if self.drafter is not None:
-            # Next-round preparation may refill the live row indices while the
-            # captured tail still publishes this round's candidates.
-            indices = self.input_buffers.state_write_req_pool_indices_buf[: ctx.bs]
-            if self.forward_step.draft_overlap is not None:
-                indices = self.forward_step.draft_overlap.snapshot(indices)
-            draft_accept_lengths = accept_lengths
-            if ctx.output_layout.num_decodes:
-                draft_accept_lengths = drafter_accept_lengths(
-                    accept_lengths, ctx.output_layout.decode_request_slice
-                )
-            next_round_input_ids = self.drafter.run(
-                base_ctx=ctx,
-                logits_output=logits_output,
-                output_tokens=output_tokens,
-                accept_lengths=draft_accept_lengths,
-            )
-            # _update_runtime_state skips future_input_map when drafter is
-            # active — drafter writes the next-round inputs directly, and the
-            # row's candidate columns are real from here on.
-            for requests in (
-                ctx.output_layout.prefill_slice,
-                ctx.output_layout.decode_request_slice,
-            ):
-                if requests.start == requests.stop:
-                    continue
-                self.runtime_states.future_input_map[indices[requests]] = (
-                    next_round_input_ids[requests].to(torch.int32)
-                )
-                self.runtime_states.mark_spec_candidates_drafted(indices[requests])
-                if self.tree_spec is not None:
-                    self.runtime_states.future_parent_map[indices[requests]] = (
-                        self.tree_spec.draft_parent_buf[requests]
+        kda_commit = (
+            self.forward_step._recording_kda_commit
+            if self.config.spec_algo == "DFLASH" and self.device == "npu"
+            else None
+        )
+        try:
+            if self.drafter is not None:
+                # Next-round preparation may refill the live row indices while the
+                # captured tail still publishes this round's candidates.
+                indices = self.input_buffers.state_write_req_pool_indices_buf[: ctx.bs]
+                if self.forward_step.draft_overlap is not None:
+                    indices = self.forward_step.draft_overlap.snapshot(indices)
+                draft_accept_lengths = accept_lengths
+                if ctx.output_layout.num_decodes:
+                    draft_accept_lengths = drafter_accept_lengths(
+                        accept_lengths, ctx.output_layout.decode_request_slice
                     )
-            self._record_draft_final_cache_step(ctx.num_extends)
+                draft_kwargs = {}
+                if kda_commit is not None:
+                    if kda_commit.window == "body_only":
+                        draft_kwargs["pre_body"] = partial(
+                            kda_commit.launch, accept_lengths
+                        )
+                        draft_kwargs["pre_head"] = kda_commit.join
+                    elif kda_commit.window == "pre_head":
+                        draft_kwargs["pre_head"] = partial(
+                            kda_commit.launch, accept_lengths
+                        )
+                    elif kda_commit.window == "full":
+                        kda_commit.launch(accept_lengths)
+                    else:
+                        raise ValueError(
+                            f"Unsupported KDA commit window {kda_commit.window!r}"
+                        )
+                next_round_input_ids = self.drafter.run(
+                    base_ctx=ctx,
+                    logits_output=logits_output,
+                    output_tokens=output_tokens,
+                    accept_lengths=draft_accept_lengths,
+                    **draft_kwargs,
+                )
+                # _update_runtime_state skips future_input_map when drafter is
+                # active — drafter writes the next-round inputs directly, and the
+                # row's candidate columns are real from here on.
+                for requests in (
+                    ctx.output_layout.prefill_slice,
+                    ctx.output_layout.decode_request_slice,
+                ):
+                    if requests.start == requests.stop:
+                        continue
+                    self.runtime_states.future_input_map[indices[requests]] = (
+                        next_round_input_ids[requests].to(torch.int32)
+                    )
+                    self.runtime_states.mark_spec_candidates_drafted(indices[requests])
+                    if self.tree_spec is not None:
+                        self.runtime_states.future_parent_map[indices[requests]] = (
+                            self.tree_spec.draft_parent_buf[requests]
+                        )
+                self._record_draft_final_cache_step(ctx.num_extends)
 
-        if self.capturable_grammar is not None:
-            self.capturable_grammar.join_post_sampler()
+            if self.capturable_grammar is not None:
+                self.capturable_grammar.join_post_sampler()
+        finally:
+            if kda_commit is not None:
+                kda_commit.join()
         return (
             output_tokens,
             accept_lengths,
@@ -2500,6 +2535,8 @@ class ModelExecutor:
         ranks do. The MoE all-to-all is a collective that requires ALL
         ranks to participate.
         """
+        if self.device == "npu":
+            self.forward_step.join_pending_kda_commit(self.execution_stream)
         self.execution_stream.wait_stream(self.default_stream)
         with self.device_module.stream(self.execution_stream):
             graph_forward_mode = ForwardMode.DECODE
@@ -2719,6 +2756,8 @@ class ModelExecutor:
         }
         if not local_pairs:
             return
+        if self.device == "npu":
+            self.forward_step.join_pending_kda_commit(self.execution_stream)
         self.default_stream.wait_stream(self.execution_stream)
         with nvtx_range("copy_cache_pages", color="purple"):
             self.token_to_kv_pool.arena.copy_blocks(local_pairs)
@@ -2736,6 +2775,8 @@ class ModelExecutor:
         """
         if not pages:
             return None
+        if self.device == "npu":
+            self.forward_step.join_pending_kda_commit(self.execution_stream)
         self.default_stream.wait_stream(self.execution_stream)
 
         if isinstance(pages, Mapping):
@@ -2809,6 +2850,8 @@ class ModelExecutor:
         """Finish a draft round the last forward left pending."""
         if self.drafter is not None:
             self.drafter.complete_round()
+        if self.device == "npu":
+            self.forward_step.join_pending_kda_commit(self.execution_stream)
 
     @nvtx_range("reset_valid_cache_length", color="orange")
     def _reset_valid_cache_length(self, forward_op) -> None:
@@ -2895,6 +2938,11 @@ class ModelExecutor:
         admission_ids: Sequence[int],
     ) -> ModelExecutionResult:
         """Execute one scheduled forward operation."""
+        if self.device == "npu":
+            # Commit occupies the AIVs used by next-round input preparation.
+            # Fence the execution stream before any of that work is queued,
+            # including the resets that precede the forward stream context.
+            self.forward_step.join_pending_kda_commit(self.execution_stream)
         if self.forward_step.draft_overlap is not None:
             self.forward_step.draft_overlap.prepare_batch(
                 tuple(zip(admission_ids, forward_op.request_pool_indices, strict=True)),
